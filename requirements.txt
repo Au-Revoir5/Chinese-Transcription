@@ -1,0 +1,5 @@
+sherpa-onnx
+sounddevice
+numpy
+gradio>=4.40
+pypinyin

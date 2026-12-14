@@ -1,0 +1,26 @@
+# --- Python ---
+venv/
+.venv/
+__pycache__/
+*.pyc
+tempCodeRunnerFile.py
+
+# --- Models (hundreds of MB; download steps are in models.py / README) ---
+sherpa-onnx-*/
+*.tar.bz2
+
+# --- Participant data (voices + answers; consent said it would not be shared) ---
+recordings/
+logs/
+pilot/
+
+# --- Generated results (keep only what the report needs; see note) ---
+results/
+
+# --- Gradio / editor / OS ---
+.gradio/
+flagged/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
