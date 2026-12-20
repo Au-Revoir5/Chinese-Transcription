@@ -24,3 +24,4 @@ flagged/
 .idea/
 .DS_Store
 Thumbs.db
+datasets/

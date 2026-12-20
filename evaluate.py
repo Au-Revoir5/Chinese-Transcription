@@ -17,6 +17,10 @@ Usage:
   python evaluate.py --setups paraformer/int8 --nr off on --augment   # faster
 
 Recordings labeled "pilot" or "tugas..." are skipped (change with --skip).
+  python evaluate.py --exclude-invalid               # only attempts marked "valid" in
+                                                     # recordings/validity.csv (label_validity.py)
+  python evaluate.py --index datasets/aishell/index.csv   # a public dataset made with
+                                                          # prepare_dataset.py (audio next to index.csv)
 
 Output:
   results/eval_<time>_utterances.csv   one row per recording per setup (use for error analysis)
@@ -28,7 +32,7 @@ import csv
 import os
 import time
 import wave
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 
 import numpy as np
@@ -36,10 +40,26 @@ import numpy as np
 import augment
 from models import available_variants, get_recognizer, variant_label
 from noise import NoiseReducer, SpeechOnset
-from scoring import CATEGORIES, cer_details
+from scoring import CATEGORIES, cer_details, normalize
 from sentences import SENTENCES
 
 SYLLABLES = {s["id"]: s["syllables"] for s in SENTENCES}
+
+
+def target_syllables(sentence_id, target):
+    """Tone-marked pinyin per character: from sentences.py for the app's sentences,
+    from pypinyin for dataset sentences (needed for the homophone/tone/initial/final analysis)."""
+    if sentence_id in SYLLABLES:
+        return SYLLABLES[sentence_id]
+    han = normalize(target)
+    if not han or not all("\u4e00" <= c <= "\u9fff" for c in han):
+        return None
+    try:
+        from pypinyin import Style, pinyin
+    except ImportError:
+        return None
+    syl = [p[0] for p in pinyin(han, style=Style.TONE)]
+    return syl if len(syl) == len(han) else None
 
 SAMPLE_RATE = 16000
 CHUNK = int(SAMPLE_RATE * 0.1)
@@ -122,7 +142,10 @@ def main():
                     help="controlled conditions from augment.py (no names = all)")
     ap.add_argument("--skip", nargs="*", default=["pilot", "tugas", "sengaja"],
                     help="skip recordings whose condition starts with these")
+    ap.add_argument("--exclude-invalid", action="store_true",
+                    help="leave out recordings not marked 'valid' in recordings/validity.csv")
     args = ap.parse_args()
+    audio_dir = os.path.dirname(os.path.abspath(args.index))   # wav paths are relative to the index
     conditions = ["original"] if args.augment is None else (args.augment or augment.CONDITIONS)
 
     with open(args.index, encoding="utf-8") as f:
@@ -130,12 +153,28 @@ def main():
                  and not any(r["condition"].lower().startswith(s) for s in args.skip)]
     if not items:
         raise SystemExit("No practice recordings in recordings/index.csv yet. Record some in the app first.")
+    if args.exclude_invalid:
+        vpath = os.path.join(REC_DIR, "validity.csv")
+        if not os.path.exists(vpath):
+            raise SystemExit("recordings/validity.csv not found. Run python label_validity.py first.")
+        with open(vpath, encoding="utf-8") as f:
+            validity = {r["wav"]: r["validity"] for r in csv.DictReader(f)}
+        unlabeled = [it["wav"] for it in items if not validity.get(it["wav"])]
+        if unlabeled:
+            raise SystemExit(f"{len(unlabeled)} recordings have no validity label yet "
+                             f"(e.g. {unlabeled[0]}). Finish python label_validity.py first.")
+        dropped = Counter(validity[it["wav"]] for it in items if validity[it["wav"]] != "valid")
+        items = [it for it in items if validity[it["wav"]] == "valid"]
+        print(f"excluded as invalid: {sum(dropped.values())} "
+              f"({', '.join(f'{k} {n}' for k, n in dropped.most_common()) or 'none'})")
     setups = args.setups or available_variants()
     print(f"{len(items)} recordings x {len(setups)} models x {len(args.nr)} NR settings"
           f" x {len(conditions)} conditions\n")
 
     os.makedirs("results", exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S") + ("_valid" if args.exclude_invalid else "")
+    if os.path.abspath(args.index) != os.path.abspath(os.path.join(REC_DIR, "index.csv")):
+        stamp += "_" + os.path.basename(audio_dir)              # e.g. _aishell
     utt_path = f"results/eval_{stamp}_utterances.csv"
     sum_path = f"results/eval_{stamp}_summary.csv"
     utt_fields = ["setup", "noise_reduction", "wav", "participant", "condition", "test_condition",
@@ -152,11 +191,17 @@ def main():
             for nr_flag in args.nr:
                 nr_on = nr_flag == "on"
                 print(f"{variant_label(key)}, noise reduction {nr_flag}")
-                for it, cond_t in ((it, c) for it in items for c in conditions):
-                    audio, sr = read_wav(os.path.join(REC_DIR, it["wav"]))
+                total, t_start = len(items) * len(conditions), time.perf_counter()
+                for done_n, (it, cond_t) in enumerate(((it, c) for it in items for c in conditions), 1):
+                    if done_n == 1 or done_n % 10 == 0 or done_n == total:
+                        el = time.perf_counter() - t_start
+                        eta = el / max(done_n - 1, 1) * (total - done_n + 1) if done_n > 1 else 0
+                        print(f"  {done_n}/{total}  ({el:.0f} s elapsed, ~{eta/60:.1f} min left)", flush=True)
+                    audio, sr = read_wav(os.path.join(audio_dir, it["wav"]))
                     audio = augment.apply(cond_t, audio, it["wav"])
                     r = run_one(rec, audio, sr, nr_on)
-                    d = cer_details(it["target"], r["heard"], SYLLABLES.get(it["sentence_id"]))
+                    d = cer_details(it["target"], r["heard"],
+                                    target_syllables(it["sentence_id"], it["target"]))
                     row = {"setup": key, "noise_reduction": nr_flag, "wav": it["wav"],
                            "participant": it["participant"], "condition": it["condition"] or "-",
                            "test_condition": cond_t,
